@@ -21,8 +21,9 @@ $ raymemory recall "en qué puerto escucha raysql" --scope rayapps
 ## Qué es recordar
 
 - **Una vez.** El mismo texto dos veces (sin contar mayúsculas ni espacios) es una memoria.
-- **Sin perder la historia.** Al recordar, la respuesta enseña las memorias más cercanas del
-  scope; si la nueva actualiza o contradice una, se vuelve a recordar con `replaces`: la vieja se
+- **Sin perder la historia.** Al recordar, la respuesta enseña las memorias del scope que se
+  parecen de verdad (similitud coseno de rayvec de al menos `--related-min`, 0,3 por defecto,
+  que va bien con el embedder `hash`; cada modelo de embeddings tiene su escala); si la nueva actualiza o contradice una, se vuelve a recordar con `replaces`: la vieja se
   queda como `superseded`, apuntando a la nueva, fuera de `recall` pero legible con `get_memory`.
 - **Lo reciente pesa más.** `recall` busca (híbrida de rayvec) entre las memorias activas y sin
   caducar, y multiplica cada resultado por su recencia: vida media de 90 días, nunca menos de 1/4.
@@ -67,10 +68,8 @@ src/main.ray       la línea de órdenes
 | Qué | Estado |
 |---|---|
 | Recordar una vez, reemplazar sin perder, filtros, caducidad, recencia, scopes, MCP | ✅ 3 tests en VM y nativo (raylang 1.27.134; net 0.18.3, mcp 0.3.2), contra el rayvec en memoria |
-| Contra rayvec de verdad | probado a mano con los binarios nativos: recordar, duplicado, recuperar, MCP |
+| Contra rayvec de verdad | probado a mano con los binarios nativos: recordar, duplicado, recuperar, MCP; con el embedder `hash`, lo relacionado da 0,55-0,6 y lo que no, 0,08-0,18 |
 | Con un modelo de embeddings y un agente de verdad | **sin probar**: en esta máquina no hay clave ni Ollama |
 
-Pendiente: las «más cercanas» de `remember` son siempre las 4 primeras de la búsqueda, porque
-rayvec devuelve puestos fusionados y no una similitud con la que poner un umbral; con un scope
-pequeño salen memorias sin relación. Un `score` de similitud en las respuestas de rayvec lo
-arreglaría.
+Necesita un rayvec que devuelva `similarity` en cada resultado (ray-language/rayvec#1); con uno
+anterior no hay similitud y `remember` no enseña ninguna memoria relacionada.

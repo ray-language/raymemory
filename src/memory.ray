@@ -28,6 +28,11 @@ pub const HALF_LIFE_DAYS: float = 90.0;
 
 pub const DAY_MS: int = 86400000;
 
+/// How similar (cosine) another memory must be, by default, to count as related when
+/// remembering. Search ranks are relative: in a small scope the first hits can be about something
+/// else. 0.3 suits rayvec's hash embedder; a real model may need another value.
+pub const RELATED_MIN: float = 0.3;
+
 pub struct Memory {
     id: string,
     text: string,
@@ -41,11 +46,16 @@ pub struct Memory {
     expires_ms: int,
     /// The search score (recall only).
     score: float,
+    /// Cosine similarity to the query, from rayvec (-1 when it gave none).
+    similarity: float,
 }
 
 pub struct Store {
     conn: vecclient.Conn,
     scope: string,
+    /// The similarity a memory needs to be listed as related (RELATED_MIN by default; each
+    /// embedding model has its own scale).
+    related_min: float,
 }
 
 pub fn collection(s: Store) -> string {
@@ -69,7 +79,7 @@ pub fn open(conn: vecclient.Conn, scope: string) -> Result<Store, string> {
     if (!valid_scope(scope)) {
         return Result.Err("a scope is 1-60 letters, digits, '-' or '_'");
     }
-    Result.Ok(Store { conn: conn, scope: scope })
+    Result.Ok(Store { conn: conn, scope: scope, related_min: RELATED_MIN })
 }
 
 fn meta_of(m: Memory) -> Json {
@@ -91,7 +101,7 @@ fn meta_of(m: Memory) -> Json {
     json.parse(o.render()).unwrap()
 }
 
-fn memory_of(id: string, text: string, meta: Json, score: float) -> Memory {
+fn memory_of(id: string, text: string, meta: Json, score: float, similarity: float) -> Memory {
     let s = fn(k: string) -> string { json.get_string(meta, k).unwrap_or("") };
     let tags = s("tags");
     Memory {
@@ -105,7 +115,8 @@ fn memory_of(id: string, text: string, meta: Json, score: float) -> Memory {
         replaces: s("replaces"),
         superseded_by: s("superseded_by"),
         expires_ms: json.get_int(meta, "expires_ms").unwrap_or(0),
-        score: score
+        score: score,
+        similarity: similarity
     }
 }
 
@@ -130,7 +141,8 @@ pub fn get(s: Store, id: string) -> Result<Memory, string> {
             id,
             json.get_string(j, "text").unwrap_or(""),
             json.member(j, "meta").unwrap_or(Json.JNull),
-            0.0
+            0.0,
+            -1.0
         )
     )
 }
@@ -156,7 +168,8 @@ fn search(s: Store, query: string, k: int, filter: [(string, string)]) -> Result
             json.get_string(h, "id").unwrap_or(""),
             json.get_string(h, "text").unwrap_or(""),
             json.member(h, "meta").unwrap_or(Json.JNull),
-            json.get_float(h, "score").unwrap_or(0.0)
+            json.get_float(h, "score").unwrap_or(0.0),
+            json.get_float(h, "similarity").unwrap_or(-1.0)
         )
     }))
 }
@@ -172,7 +185,7 @@ pub struct Remembered {
     existed: bool,
     /// The memory it replaced ("" if none).
     replaced: string,
-    /// Other active memories close to it, most related first.
+    /// Other active memories close to it (similarity at least the store's related_min), most related first.
     related: [Memory],
 }
 
@@ -216,7 +229,8 @@ pub fn remember(s: Store, n: Note, now_ms: int) -> Result<Remembered, string> {
         replaces: n.replaces,
         superseded_by: "",
         expires_ms: if (n.ttl_days > 0) { now_ms + n.ttl_days * DAY_MS } else { 0 },
-        score: 0.0
+        score: 0.0,
+        similarity: -1.0
     };
     put(s, m)?;
     match (old) {
@@ -228,7 +242,9 @@ pub fn remember(s: Store, n: Note, now_ms: int) -> Result<Remembered, string> {
         },
         Option.None => { },
     }
-    let related = near.filter(fn(x: Memory) -> bool { x.id != n.replaces });
+    let related = near.filter(fn(x: Memory) -> bool {
+        x.id != n.replaces && x.similarity >= s.related_min
+    });
     Result.Ok(Remembered { memory: m, existed: false, replaced: n.replaces, related: related })
 }
 

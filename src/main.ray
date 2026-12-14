@@ -16,6 +16,7 @@ const USAGE: string = `raymemory — what an agent remembers between conversatio
 
   --scope S        a project or a user (default 'default'); each scope is the rayvec collection mem-S
   --api URL        rayvec (RAYVEC_API, default http://127.0.0.1:9600), --token T (RAYVEC_TOKEN)
+  --related-min X  how similar (cosine) a memory must be to show as related (RAYMEMORY_RELATED_MIN, 0.3)
   kinds: fact, preference, decision, episode, note`;
 
 const VALUED: [string] = [
@@ -27,7 +28,8 @@ const VALUED: [string] = [
     "--tag",
     "--replaces",
     "--ttl-days",
-    "--k"
+    "--k",
+    "--related-min"
 ];
 
 fn option(a: [string], name: string, default: string) -> string {
@@ -75,7 +77,12 @@ fn store_of(a: [string]) -> Result<memory.Store, string> {
         api: option(a, "--api", env_or("RAYVEC_API", "http://127.0.0.1:9600")),
         token: option(a, "--token", env_or("RAYVEC_TOKEN", ""))
     };
-    memory.open(conn, option(a, "--scope", env_or("RAYMEMORY_SCOPE", "default")))
+    var s = memory.open(conn, option(a, "--scope", env_or("RAYMEMORY_SCOPE", "default")))?;
+    let min = option(a, "--related-min", env_or("RAYMEMORY_RELATED_MIN", ""));
+    if (min != "") {
+        s.related_min = parse_float(min).ok_or("--related-min is a number, like 0.3")?;
+    }
+    Result.Ok(s)
 }
 
 fn args_json(pairs: [(string, string)], tags: [string], ints: [(string, int)]) -> Json {
