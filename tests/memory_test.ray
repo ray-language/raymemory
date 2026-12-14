@@ -40,6 +40,10 @@ fn remembers_once_and_replaces_without_losing() {
         .unwrap();
     assert(again.existed);
     assert_eq(again.memory.id, a.memory.id);
+    // Something that shares a word but is about something else is not related.
+    let other = memory.remember(s, note("Lunch on Fridays runs late, around three", "fact", "team"), now)
+        .unwrap();
+    assert_eq(other.related.len(), 0);
     // A new one that talks about the same thing shows the old one as related.
     let b = memory.remember(s, note("The deploy now runs from GitHub Actions", "fact", "deploy"), now + DAY)
         .unwrap();

@@ -1,8 +1,9 @@
 //! A stand-in for rayvec in tests: the four endpoints raymemory uses, in memory, ranking by how
-//! many words a document shares with the query. Handlers get a copy of what they capture, so
+//! many words a document shares with the query (also its similarity). Handlers get a copy of what they capture, so
 //! the documents live in one actor fiber.
 
 import std/json;
+import std/math;
 import std/net;
 import net/webserver;
 from std/json import Json;
@@ -18,7 +19,7 @@ pub enum Ask {
     Put(string, [Doc], Channel<int>),
     Get(string, string, Channel<Option<Doc>>),
     Delete(string, string, Channel<bool>),
-    Search(string, string, int, Map<string, string>, Channel<Option<[(float, Doc)]>>),
+    Search(string, string, int, Map<string, string>, Channel<Option<[(float, float, Doc)]>>),
 }
 
 fn words(s: string) -> [string] {
@@ -71,7 +72,7 @@ fn actor(inbox: Channel<Ask>) {
                     continue;
                 }
                 let qw = words(q);
-                var scored: [(float, Doc)] = [];
+                var scored: [(float, float, Doc)] = [];
                 for (id, d) in colls.get(c).unwrap() {
                     var ok = true;
                     for (fk, fv) in filter {
@@ -85,12 +86,14 @@ fn actor(inbox: Channel<Ask>) {
                     let dw = words(d.text);
                     let shared = qw.filter(fn(w: string) -> bool { dw.contains(w) }).len();
                     if (shared > 0) {
-                        scored.push(((shared as float) / ((qw.len() + 1) as float), d));
+                        // Like a cosine of the two word sets.
+                        let sim = (shared as float) / math.sqrt((qw.len() * dw.len()) as float);
+                        scored.push(((shared as float) / ((qw.len() + 1) as float), sim, d));
                     }
                 }
                 let ranked = sort_by(
                     scored,
-                    fn(a: (float, Doc), b: (float, Doc)) -> bool { a.0 > b.0 }
+                    fn(a: (float, float, Doc), b: (float, float, Doc)) -> bool { a.0 > b.0 }
                 );
                 send(
                     reply,
@@ -158,7 +161,7 @@ fn handle(inbox: Channel<Ask>, req: Request) -> Response {
             },
             _ => { },
         }
-        let r: Channel<Option<[(float, Doc)]>> = Channel.bounded(1);
+        let r: Channel<Option<[(float, float, Doc)]>> = Channel.bounded(1);
         send(
             inbox,
             Ask.Search(
@@ -171,11 +174,12 @@ fn handle(inbox: Channel<Ask>, req: Request) -> Response {
         );
         return match (recv(r).unwrap_or(Option.None)) {
             Option.Some(hits) => {
-                let items = hits.map(fn(h: (float, Doc)) -> string {
-                    let (score, d) = h;
+                let items = hits.map(fn(h: (float, float, Doc)) -> string {
+                    let (score, sim, d) = h;
                     json.obj()
                         .field("id", d.id)
                         .field("score", score)
+                        .field("similarity", sim)
                         .field("text", d.text)
                         .field("meta", d.meta)
                         .render()
