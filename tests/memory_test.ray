@@ -1,0 +1,156 @@
+// raymemory against the fake rayvec: remembering twice, replacing, filters, expiry, recency, and
+// the MCP provider as a client would see it.
+
+import std/json;
+import mcp/serve;
+import fakevec;
+import memory;
+import mcpserver;
+import vecclient;
+
+const DAY: int = 86400000;
+
+fn store(scope: string) -> memory.Store {
+    let url = fakevec.start().unwrap();
+    memory.open(vecclient.Conn { api: url, token: "" }, scope).unwrap()
+}
+
+fn note(text: string, kind: string, subject: string) -> memory.Note {
+    memory.Note { text: text, kind: kind, subject: subject, tags: [], replaces: "", ttl_days: 0 }
+}
+
+fn ask(q: string) -> memory.Ask {
+    memory.Ask { query: q, k: 5, kind: "", subject: "" }
+}
+
+fn texts(ms: [memory.Memory]) -> [string] {
+    ms.map(fn(m: memory.Memory) -> string { m.text })
+}
+
+@test
+fn remembers_once_and_replaces_without_losing() {
+    let s = store("proj");
+    let now = 1797256800000;
+    let a = memory.remember(s, note("The deploy runs from the build server", "fact", "deploy"), now)
+        .unwrap();
+    assert(!a.existed);
+    assert(a.memory.id.starts_with("m-"));
+    // Same text, other spacing and case: the same memory.
+    let again = memory.remember(s, note("  the deploy runs from  the build server", "fact", "deploy"), now)
+        .unwrap();
+    assert(again.existed);
+    assert_eq(again.memory.id, a.memory.id);
+    // A new one that talks about the same thing shows the old one as related.
+    let b = memory.remember(s, note("The deploy now runs from GitHub Actions", "fact", "deploy"), now + DAY)
+        .unwrap();
+    assert_eq(b.related.map(fn(m: memory.Memory) -> string { m.id }), [a.memory.id]);
+    // Replacing: the old one stays, superseded, out of recall.
+    var fix = note("The deploy runs from GitHub Actions since March", "fact", "deploy");
+    fix.replaces = b.memory.id;
+    let c = memory.remember(s, fix, now + 2 * DAY).unwrap();
+    assert_eq(c.replaced, b.memory.id);
+    let old = memory.get(s, b.memory.id).unwrap();
+    assert_eq((old.state, old.superseded_by), (memory.SUPERSEDED, c.memory.id));
+    let found = texts(memory.recall(s, ask("where does the deploy run"), now + 2 * DAY).unwrap());
+    assert(found.contains("The deploy runs from GitHub Actions since March"));
+    assert(!found.contains("The deploy now runs from GitHub Actions"));
+    assert(memory.remember(s, note("x", "rumor", ""), now)
+        .err()
+        .unwrap()
+        .contains("kind is one of"));
+    assert(memory.remember(s, note("  ", "", ""), now).is_err());
+    var bad = note("y", "", "");
+    bad.replaces = "m-nope";
+    assert(memory.remember(s, bad, now).err().unwrap().contains("no memory 'm-nope'"));
+}
+
+@test
+fn recall_filters_expires_and_prefers_recent() {
+    let s = store("user");
+    let now = 1797256800000;
+    memory.remember(s, note("Ana prefers short answers in Spanish", "preference", "ana"), now - 300 * DAY)
+        .unwrap();
+    memory.remember(s, note("Ana asked for answers with code in English", "preference", "ana"), now - DAY)
+        .unwrap();
+    memory.remember(s, note("Bob prefers long answers", "preference", "bob"), now).unwrap();
+    var brief = note("Ana is on call this week, answers may be slow", "episode", "ana");
+    brief.ttl_days = 7;
+    memory.remember(s, brief, now - 10 * DAY).unwrap();
+
+    let ana = memory.recall(s, memory.Ask { query: "answers Ana prefers", k: 5, kind: "", subject: "ana" }, now)
+        .unwrap();
+    // The expired episode is out, Bob is filtered out, and the recent preference comes first.
+    assert_eq(
+        texts(ana),
+        ["Ana asked for answers with code in English", "Ana prefers short answers in Spanish"]
+    );
+    assert(memory.recency(now - 90 * DAY, now) < 0.63);
+    assert(memory.recency(now, now) == 1.0);
+    let prefs = memory.recall(s, memory.Ask { query: "answers", k: 1, kind: "preference", subject: "" }, now)
+        .unwrap();
+    assert_eq(prefs.len(), 1);
+    assert_eq(
+        memory.recall(memory.open(s.conn, "empty").unwrap(), ask("anything"), now).unwrap().len(),
+        0
+    );
+    assert_eq(memory.age(now - 3 * DAY, now), "3 days ago");
+    assert_eq(memory.age(now - 200 * DAY, now), "6 months ago");
+    assert(memory.open(s.conn, "../x").is_err());
+}
+
+fn rpc(id: int, method: string, params: string) -> string {
+    `{"jsonrpc":"2.0","id":${id},"method":"${method}","params":${params}}`
+}
+
+fn call(p: serve.Provider, tool: string, args: string) -> (string, bool) {
+    let line = serve.handle(p, rpc(1, "tools/call", `{"name":"${tool}","arguments":${args}}`))
+        .unwrap();
+    let r = json.member(json.parse(line).unwrap(), "result").unwrap();
+    let content = json.get_array(r, "content").unwrap();
+    (json.get_string(content[0], "text").unwrap(), json.get_bool(r, "isError").unwrap_or(false))
+}
+
+@test
+fn an_agent_remembers_and_recalls_over_mcp() {
+    let p = mcpserver.build(store("team"));
+    let init = serve.handle(p, rpc(
+        0,
+        "initialize",
+        `{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"t","version":"0"}}`
+    ))
+        .unwrap();
+    assert(init.contains("scope is 'team'"));
+    let list = serve.handle(p, rpc(2, "tools/list", "{}")).unwrap();
+    for name in ["recall", "get_memory", "remember", "forget"] {
+        assert(list.contains(`"name":"${name}"`));
+    }
+    let (first, _) = call(
+        p,
+        "remember",
+        `{"text":"Releases happen on Tuesdays","kind":"decision","subject":"release","tags":["Process"]}`
+    );
+    assert(first.starts_with("Remembered m-"));
+    let id = first.substring(11, first.len() - 1);
+    let (dup, _) = call(p, "remember", `{"text":"Releases happen on Tuesdays"}`);
+    assert(
+        dup.starts_with(
+            "Already remembered: [${id}] decision about release, today #process: Releases happen on Tuesdays"
+        )
+    );
+    let (second, _) = call(
+        p,
+        "remember",
+        `{"text":"Releases moved to Thursdays","kind":"decision","subject":"release"}`
+    );
+    assert(second.contains("Closest memories in this scope"));
+    assert(second.contains("[${id}]"));
+    let (found, _) = call(p, "recall", `{"query":"when are releases","subject":"release"}`);
+    assert_eq(found.split("\n").len(), 2);
+    let (nothing, _) = call(p, "recall", `{"query":"vacation policy"}`);
+    assert_eq(nothing, "Nothing remembered about that in scope team.");
+    let (gone, _) = call(p, "forget", `{"id":"${id}"}`);
+    assert_eq(gone, "Forgot ${id}.");
+    let (missing, failed) = call(p, "get_memory", `{"id":"${id}"}`);
+    assert(failed);
+    assert(missing.contains("no memory"));
+}

@@ -1,0 +1,160 @@
+//! raymemory: memory for agents across conversations, over MCP, kept in rayvec.
+
+import std/json;
+import mcp/serve;
+import mcpserver;
+import memory;
+import vecclient;
+from std/json import Json;
+
+const USAGE: string = `raymemory — what an agent remembers between conversations, kept in rayvec
+
+  raymemory mcp [--scope S]                        MCP over stdio: recall, get_memory, remember, forget
+  raymemory remember TEXT [--kind K] [--subject S] [--tag T]… [--replaces ID] [--ttl-days N] [--scope S]
+  raymemory recall QUERY [--k 5] [--kind K] [--subject S] [--scope S]
+  raymemory forget ID [--scope S]
+
+  --scope S        a project or a user (default 'default'); each scope is the rayvec collection mem-S
+  --api URL        rayvec (RAYVEC_API, default http://127.0.0.1:9600), --token T (RAYVEC_TOKEN)
+  kinds: fact, preference, decision, episode, note`;
+
+const VALUED: [string] = [
+    "--scope",
+    "--api",
+    "--token",
+    "--kind",
+    "--subject",
+    "--tag",
+    "--replaces",
+    "--ttl-days",
+    "--k"
+];
+
+fn option(a: [string], name: string, default: string) -> string {
+    for i in 0..a.len() {
+        if (a[i] == name && i + 1 < a.len()) {
+            return a[i + 1];
+        }
+    }
+    default
+}
+
+fn all_of(a: [string], name: string) -> [string] {
+    var out: [string] = [];
+    for i in 0..a.len() {
+        if (a[i] == name && i + 1 < a.len()) {
+            out.push(a[i + 1]);
+        }
+    }
+    out
+}
+
+fn positional(a: [string]) -> [string] {
+    var out: [string] = [];
+    var i = 0;
+    while (i < a.len()) {
+        if (VALUED.contains(a[i])) {
+            i = i + 2;
+        } else {
+            if (!a[i].starts_with("--")) {
+                out.push(a[i]);
+            }
+            i = i + 1;
+        }
+    }
+    out
+}
+
+fn env_or(name: string, default: string) -> string {
+    let v = env(name).unwrap_or("");
+    if (v == "") { default } else { v }
+}
+
+fn store_of(a: [string]) -> Result<memory.Store, string> {
+    let conn = vecclient.Conn {
+        api: option(a, "--api", env_or("RAYVEC_API", "http://127.0.0.1:9600")),
+        token: option(a, "--token", env_or("RAYVEC_TOKEN", ""))
+    };
+    memory.open(conn, option(a, "--scope", env_or("RAYMEMORY_SCOPE", "default")))
+}
+
+fn args_json(pairs: [(string, string)], tags: [string], ints: [(string, int)]) -> Json {
+    var o = json.obj();
+    for (k, v) in pairs {
+        if (v != "") {
+            o = o.field(k, v);
+        }
+    }
+    if (tags.len() > 0) {
+        o = o.field("tags", tags);
+    }
+    for (k, v) in ints {
+        if (v > 0) {
+            o = o.field(k, v);
+        }
+    }
+    json.parse(o.render()).unwrap()
+}
+
+fn run(a: [string]) -> Result<string, string> {
+    let cmd = a[0];
+    let rest = a.slice(1, a.len());
+    let s = store_of(rest)?;
+    let words = positional(rest).join(" ");
+    match (cmd) {
+        "remember" => mcpserver.remember(
+            s,
+            args_json(
+                [
+                    ("text", words),
+                    ("kind", option(rest, "--kind", "")),
+                    ("subject", option(rest, "--subject", "")),
+                    ("replaces", option(rest, "--replaces", ""))
+                ],
+                all_of(rest, "--tag"),
+                [("ttl_days", parse_int(option(rest, "--ttl-days", "0")).unwrap_or(0))]
+            )
+        ),
+        "recall" => mcpserver.recall(
+            s,
+            args_json(
+                [
+                    ("query", words),
+                    ("kind", option(rest, "--kind", "")),
+                    ("subject", option(rest, "--subject", ""))
+                ],
+                [],
+                [("k", parse_int(option(rest, "--k", "5")).unwrap_or(5))]
+            )
+        ),
+        "forget" => mcpserver.forget(s, args_json([("id", words)], [], [])),
+        _ => Result.Err("unknown command '${cmd}'\n\n${USAGE}"),
+    }
+}
+
+fn main() -> int {
+    let a = args();
+    if (a.len() == 0 || a[0] == "--help" || a[0] == "-h" || a[0] == "help") {
+        print(USAGE);
+        return if (a.len() == 0) { 2 } else { 0 };
+    }
+    if (a[0] == "mcp") {
+        return match (store_of(a.slice(1, a.len()))) {
+            Result.Ok(s) => serve.stdio(mcpserver.build(s)),
+            Result.Err(e) => {
+                eprint("raymemory: ${e}");
+                1
+            },
+        };
+    }
+    match (run(a)) {
+        Result.Ok(out) => {
+            print(out);
+            0
+        },
+        Result.Err(e) => {
+            eprint("raymemory: ${e}");
+            1
+        },
+    }
+}

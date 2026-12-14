@@ -1,0 +1,303 @@
+//! What it means to remember, on top of rayvec. A memory is a document in the collection of its
+//! scope (`mem-<scope>`) with metadata: kind (fact, preference, decision, episode, note), subject,
+//! tags, when it was made, its state, and an optional expiry.
+//!
+//! - remember: the same text twice is one memory; a new one can replace an old one, which stays
+//!   (state superseded, pointing to its successor) so the history is not lost; the answer lists
+//!   the related memories, so whoever remembers can see a contradiction and replace.
+//! - recall: hybrid search over the active, unexpired memories of a scope, re-ranked so that
+//!   recent ones weigh more (half-life of 90 days); kind and subject filter exactly.
+//! - forget: deletes one.
+
+import std/json;
+import std/math;
+import std/time;
+import std/url;
+import std/uuid;
+import vecclient;
+from std/json import Json;
+
+pub const KINDS: [string] = ["fact", "preference", "decision", "episode", "note"];
+
+pub const ACTIVE: string = "active";
+
+pub const SUPERSEDED: string = "superseded";
+
+/// Days for a memory's weight in recall to halve.
+pub const HALF_LIFE_DAYS: float = 90.0;
+
+pub const DAY_MS: int = 86400000;
+
+pub struct Memory {
+    id: string,
+    text: string,
+    kind: string,
+    subject: string,
+    tags: [string],
+    created_ms: int,
+    state: string,
+    replaces: string,
+    superseded_by: string,
+    expires_ms: int,
+    /// The search score (recall only).
+    score: float,
+}
+
+pub struct Store {
+    conn: vecclient.Conn,
+    scope: string,
+}
+
+pub fn collection(s: Store) -> string {
+    "mem-${s.scope}"
+}
+
+fn valid_scope(scope: string) -> bool {
+    if (scope == "" || scope.len() > 60) {
+        return false;
+    }
+    for c in scope.chars() {
+        let t = to_string(c);
+        if (!(c.is_alphanumeric() || t == "-" || t == "_")) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn open(conn: vecclient.Conn, scope: string) -> Result<Store, string> {
+    if (!valid_scope(scope)) {
+        return Result.Err("a scope is 1-60 letters, digits, '-' or '_'");
+    }
+    Result.Ok(Store { conn: conn, scope: scope })
+}
+
+fn meta_of(m: Memory) -> Json {
+    var o = json.obj()
+        .field("kind", m.kind)
+        .field("subject", m.subject)
+        .field("tags", m.tags.join(","))
+        .field("created_ms", m.created_ms)
+        .field("state", m.state);
+    if (m.replaces != "") {
+        o = o.field("replaces", m.replaces);
+    }
+    if (m.superseded_by != "") {
+        o = o.field("superseded_by", m.superseded_by);
+    }
+    if (m.expires_ms > 0) {
+        o = o.field("expires_ms", m.expires_ms);
+    }
+    json.parse(o.render()).unwrap()
+}
+
+fn memory_of(id: string, text: string, meta: Json, score: float) -> Memory {
+    let s = fn(k: string) -> string { json.get_string(meta, k).unwrap_or("") };
+    let tags = s("tags");
+    Memory {
+        id: id,
+        text: text,
+        kind: s("kind"),
+        subject: s("subject"),
+        tags: if (tags == "") { [] } else { tags.split(",") },
+        created_ms: json.get_int(meta, "created_ms").unwrap_or(0),
+        state: s("state"),
+        replaces: s("replaces"),
+        superseded_by: s("superseded_by"),
+        expires_ms: json.get_int(meta, "expires_ms").unwrap_or(0),
+        score: score
+    }
+}
+
+fn put(s: Store, m: Memory) -> Result<int, string> {
+    let doc = json.obj().field("id", m.id).field("text", m.text).field("meta", meta_of(m)).render();
+    vecclient.call(
+        s.conn,
+        "POST",
+        vecclient.coll_path(collection(s)) + "/docs",
+        `{"docs":[${doc}]}`
+    )?;
+    Result.Ok(1)
+}
+
+pub fn get(s: Store, id: string) -> Result<Memory, string> {
+    let j = vecclient.call(s.conn, "GET", vecclient.coll_path(collection(s)) + "/docs/${url.url_encode(id)}", "")
+        .map_err(fn(e: string) -> string {
+        if (e.contains("404")) { "no memory '${id}' in scope ${s.scope}" } else { e }
+    })?;
+    Result.Ok(
+        memory_of(
+            id,
+            json.get_string(j, "text").unwrap_or(""),
+            json.member(j, "meta").unwrap_or(Json.JNull),
+            0.0
+        )
+    )
+}
+
+/// The raw hits of a search over the scope, with exact metadata filters.
+fn search(s: Store, query: string, k: int, filter: [(string, string)]) -> Result<[Memory], string> {
+    var f = json.obj();
+    for (key, v) in filter {
+        f = f.field(key, v);
+    }
+    let body = json.obj().field("query", query).field("k", k).field("filter", f).render();
+    let j = match (vecclient.call(s.conn, "POST", vecclient.coll_path(collection(s)) + "/search", body)) {
+        Result.Ok(j) => j,
+        // A scope nobody has written to yet is empty, not an error.
+        Result.Err(e) => if (e.contains("404")) {
+            return Result.Ok([]);
+        } else {
+            return Result.Err(e);
+        },
+    };
+    Result.Ok(json.get_array(j, "hits").unwrap_or([]).map(fn(h: Json) -> Memory {
+        memory_of(
+            json.get_string(h, "id").unwrap_or(""),
+            json.get_string(h, "text").unwrap_or(""),
+            json.member(h, "meta").unwrap_or(Json.JNull),
+            json.get_float(h, "score").unwrap_or(0.0)
+        )
+    }))
+}
+
+fn same_text(a: string, b: string) -> bool {
+    let norm = fn(x: string) -> string { x.trim().to_lower().split(" ").filter(fn(w: string) -> bool { w != "" }).join(" ") };
+    norm(a) == norm(b)
+}
+
+pub struct Remembered {
+    memory: Memory,
+    /// Already there with the same text: nothing was added.
+    existed: bool,
+    /// The memory it replaced ("" if none).
+    replaced: string,
+    /// Other active memories close to it, most related first.
+    related: [Memory],
+}
+
+pub struct Note {
+    text: string,
+    kind: string,
+    subject: string,
+    tags: [string],
+    /// The id of a memory this one replaces ("" if none).
+    replaces: string,
+    /// Days until it no longer counts (0: never).
+    ttl_days: int,
+}
+
+pub fn remember(s: Store, n: Note, now_ms: int) -> Result<Remembered, string> {
+    if (n.text.trim() == "") {
+        return Result.Err("there is nothing to remember: the text is empty");
+    }
+    let kind = if (n.kind == "") { "note" } else { n.kind };
+    if (!KINDS.contains(kind)) {
+        return Result.Err("kind is one of ${KINDS.join(", ")}");
+    }
+    let near = search(s, n.text, 4, [("state", ACTIVE)])?;
+    for m in near {
+        if (same_text(m.text, n.text) && m.id != n.replaces) {
+            return Result.Ok(Remembered { memory: m, existed: true, replaced: "", related: [] });
+        }
+    }
+    let old = if (n.replaces != "") { Option.Some(get(s, n.replaces)?) } else { Option.None };
+    let id = "m-${uuid.uuid_v7()}";
+    let m = Memory {
+        id: id,
+        text: n.text.trim(),
+        kind: kind,
+        subject: n.subject.trim(),
+        tags: n.tags
+            .map(fn(t: string) -> string { t.trim().to_lower() })
+            .filter(fn(t: string) -> bool { t != "" }),
+        created_ms: now_ms,
+        state: ACTIVE,
+        replaces: n.replaces,
+        superseded_by: "",
+        expires_ms: if (n.ttl_days > 0) { now_ms + n.ttl_days * DAY_MS } else { 0 },
+        score: 0.0
+    };
+    put(s, m)?;
+    match (old) {
+        Option.Some(o) => {
+            var was = o;
+            was.state = SUPERSEDED;
+            was.superseded_by = id;
+            put(s, was)?;
+        },
+        Option.None => { },
+    }
+    let related = near.filter(fn(x: Memory) -> bool { x.id != n.replaces });
+    Result.Ok(Remembered { memory: m, existed: false, replaced: n.replaces, related: related })
+}
+
+/// How much a memory of this age weighs: 1 today, 1/2 after a half-life, never below 1/4.
+pub fn recency(created_ms: int, now_ms: int) -> float {
+    let days = ((now_ms - created_ms) as float) / (DAY_MS as float);
+    let w = math.pow(0.5, if (days > 0.0) { days / HALF_LIFE_DAYS } else { 0.0 });
+    0.25 + 0.75 * w
+}
+
+pub struct Ask {
+    query: string,
+    k: int,
+    kind: string,
+    subject: string,
+}
+
+pub fn recall(s: Store, a: Ask, now_ms: int) -> Result<[Memory], string> {
+    var filter = [("state", ACTIVE)];
+    if (a.kind != "") {
+        filter.push(("kind", a.kind));
+    }
+    if (a.subject != "") {
+        filter.push(("subject", a.subject));
+    }
+    // More than asked for: expiry and recency reorder what the search found.
+    let k = if (a.k < 1) { 5 } else { a.k };
+    let hits = search(s, a.query, k * 3, filter)?;
+    let live = hits.filter(fn(m: Memory) -> bool { m.expires_ms == 0 || m.expires_ms > now_ms });
+    let ranked = sort_by(live.map(fn(m: Memory) -> Memory {
+        var x = m;
+        x.score = m.score * recency(m.created_ms, now_ms);
+        x
+    }), fn(a: Memory, b: Memory) -> bool { a.score > b.score });
+    Result.Ok(if (ranked.len() > k) { ranked.slice(0, k) } else { ranked })
+}
+
+pub fn forget(s: Store, id: string) -> Result<bool, string> {
+    let j = vecclient.call(
+        s.conn,
+        "DELETE",
+        vecclient.coll_path(collection(s)) + "/docs/${url.url_encode(id)}",
+        ""
+    )?;
+    Result.Ok(json.get_bool(j, "deleted").unwrap_or(false))
+}
+
+/// "today", "3 days ago", "5 months ago".
+pub fn age(created_ms: int, now_ms: int) -> string {
+    let days = (now_ms - created_ms) / DAY_MS;
+    if (days < 1) {
+        "today"
+    } else if (days == 1) {
+        "yesterday"
+    } else if (days < 60) {
+        "${days} days ago"
+    } else {
+        "${days / 30} months ago"
+    }
+}
+
+/// One memory as a line for a model: id, kind, subject, age, tags, text.
+pub fn line(m: Memory, now_ms: int) -> string {
+    let subject = if (m.subject == "") { "" } else { " about ${m.subject}" };
+    let tags = if (m.tags.len() == 0) { "" } else { " #${m.tags.join(" #")}" };
+    let state = if (m.state == SUPERSEDED) { ", superseded by ${m.superseded_by}" } else { "" };
+    "[${m.id}] ${m.kind}${subject}, ${age(m.created_ms, now_ms)}${state}${tags}: ${m.text}"
+}
+
+pub fn now() -> int {
+    time.now()
+}

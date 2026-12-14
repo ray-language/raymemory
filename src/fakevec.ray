@@ -1,0 +1,207 @@
+//! A stand-in for rayvec in tests: the four endpoints raymemory uses, in memory, ranking by how
+//! many words a document shares with the query. Handlers get a copy of what they capture, so
+//! the documents live in one actor fiber.
+
+import std/json;
+import std/net;
+import net/webserver;
+from std/json import Json;
+from net/webserver import Request, Response;
+
+struct Doc {
+    id: string,
+    text: string,
+    meta: Json,
+}
+
+pub enum Ask {
+    Put(string, [Doc], Channel<int>),
+    Get(string, string, Channel<Option<Doc>>),
+    Delete(string, string, Channel<bool>),
+    Search(string, string, int, Map<string, string>, Channel<Option<[(float, Doc)]>>),
+}
+
+fn words(s: string) -> [string] {
+    var out: [string] = [];
+    var cur = "";
+    for c in (s.to_lower() + " ").chars() {
+        if (c.is_alphanumeric()) {
+            cur = cur + to_string(c);
+        } else {
+            if (cur.len() > 2) {
+                out.push(cur);
+            }
+            cur = "";
+        }
+    }
+    out
+}
+
+fn meta_value(meta: Json, key: string) -> string {
+    match (json.member(meta, key)) {
+        Option.Some(Json.JStr(v)) => v,
+        Option.Some(other) => json.stringify(other),
+        Option.None => "",
+    }
+}
+
+fn actor(inbox: Channel<Ask>) {
+    let colls: Map<string, Map<string, Doc>> = Map.new();
+    while (true) {
+        match (recv(inbox)) {
+            Option.Some(Ask.Put(c, docs, reply)) => {
+                let m = colls.get_or(c, Map.new());
+                for d in docs {
+                    m.insert(d.id, d);
+                }
+                colls.insert(c, m);
+                send(reply, docs.len());
+            },
+            Option.Some(Ask.Get(c, id, reply)) => send(reply, colls.get_or(c, Map.new()).get(id)),
+            Option.Some(Ask.Delete(c, id, reply)) => {
+                let m = colls.get_or(c, Map.new());
+                let had = m.contains_key(id);
+                m.remove(id);
+                colls.insert(c, m);
+                send(reply, had);
+            },
+            Option.Some(Ask.Search(c, q, k, filter, reply)) => {
+                if (!colls.contains_key(c)) {
+                    send(reply, Option.None);
+                    continue;
+                }
+                let qw = words(q);
+                var scored: [(float, Doc)] = [];
+                for (id, d) in colls.get(c).unwrap() {
+                    var ok = true;
+                    for (fk, fv) in filter {
+                        if (meta_value(d.meta, fk) != fv) {
+                            ok = false;
+                        }
+                    }
+                    if (!ok) {
+                        continue;
+                    }
+                    let dw = words(d.text);
+                    let shared = qw.filter(fn(w: string) -> bool { dw.contains(w) }).len();
+                    if (shared > 0) {
+                        scored.push(((shared as float) / ((qw.len() + 1) as float), d));
+                    }
+                }
+                let ranked = sort_by(
+                    scored,
+                    fn(a: (float, Doc), b: (float, Doc)) -> bool { a.0 > b.0 }
+                );
+                send(
+                    reply,
+                    Option.Some(if (ranked.len() > k) { ranked.slice(0, k) } else { ranked })
+                );
+            },
+            Option.None => break,
+        }
+    }
+}
+
+fn json_reply(status: int, body: string) -> Response {
+    var r = webserver.text(status, body);
+    r.headers.insert("Content-Type", "application/json");
+    r
+}
+
+fn doc_json(d: Doc) -> string {
+    json.obj().field("id", d.id).field("text", d.text).field("meta", d.meta).render()
+}
+
+fn handle(inbox: Channel<Ask>, req: Request) -> Response {
+    let parts = req.path.split("/").filter(fn(p: string) -> bool { p != "" });
+    if (parts.len() < 4 || parts[0] != "v1" || parts[1] != "collections") {
+        return json_reply(404, `{"error":"no such endpoint"}`);
+    }
+    let c = parts[2];
+    let body = json.parse(webserver.request_text(req).unwrap_or("")).unwrap_or(Json.JNull);
+    if (parts.len() == 4 && parts[3] == "docs" && req.method == "POST") {
+        let docs = json.get_array(body, "docs").unwrap_or([]).map(fn(d: Json) -> Doc {
+            Doc {
+                id: json.get_string(d, "id").unwrap_or(""),
+                text: json.get_string(d, "text").unwrap_or(""),
+                meta: json.member(d, "meta").unwrap_or(Json.JNull)
+            }
+        });
+        let r: Channel<int> = Channel.bounded(1);
+        send(inbox, Ask.Put(c, docs, r));
+        let n = recv(r).unwrap_or(0);
+        let ids = docs.map(fn(d: Doc) -> string { d.id });
+        return json_reply(200, json.obj().field("added", n).field("ids", ids).render());
+    }
+    if (parts.len() == 5 && parts[3] == "docs") {
+        if (req.method == "GET") {
+            let r: Channel<Option<Doc>> = Channel.bounded(1);
+            send(inbox, Ask.Get(c, parts[4], r));
+            return match (recv(r).unwrap_or(Option.None)) {
+                Option.Some(d) => json_reply(200, doc_json(d)),
+                Option.None => json_reply(404, `{"error":"no document"}`),
+            };
+        }
+        if (req.method == "DELETE") {
+            let r: Channel<bool> = Channel.bounded(1);
+            send(inbox, Ask.Delete(c, parts[4], r));
+            return json_reply(200, json.obj().field("deleted", recv(r).unwrap_or(false)).render());
+        }
+    }
+    if (parts.len() == 4 && parts[3] == "search") {
+        let filter: Map<string, string> = Map.new();
+        match (json.member(body, "filter")) {
+            Option.Some(Json.JObject(m)) => {
+                for (k, v) in m {
+                    filter.insert(k, json.as_string(v).unwrap_or(json.stringify(v)));
+                }
+            },
+            _ => { },
+        }
+        let r: Channel<Option<[(float, Doc)]>> = Channel.bounded(1);
+        send(
+            inbox,
+            Ask.Search(
+                c,
+                json.get_string(body, "query").unwrap_or(""),
+                json.get_int(body, "k").unwrap_or(10),
+                filter,
+                r
+            )
+        );
+        return match (recv(r).unwrap_or(Option.None)) {
+            Option.Some(hits) => {
+                let items = hits.map(fn(h: (float, Doc)) -> string {
+                    let (score, d) = h;
+                    json.obj()
+                        .field("id", d.id)
+                        .field("score", score)
+                        .field("text", d.text)
+                        .field("meta", d.meta)
+                        .render()
+                });
+                json_reply(200, `{"hits":[${items.join(",")}]}`)
+            },
+            Option.None => json_reply(404, `{"error":"no collection '${c}'"}`),
+        };
+    }
+    json_reply(404, `{"error":"no such endpoint"}`)
+}
+
+/// Starts the fake on 127.0.0.1 and an ephemeral port; returns its base URL.
+pub fn start() -> Result<string, string> {
+    let listener = net.tcp_listen("127.0.0.1", 0)?;
+    let port = net.local_port(listener);
+    let inbox: Channel<Ask> = Channel.bounded(16);
+    spawn(fn() {
+        actor(inbox);
+    });
+    spawn(fn() {
+        var o = webserver.options();
+        o.no_stdout = true;
+        let _ = webserver.serve_options_on(listener, o, fn() -> fn(Request) -> Response {
+            fn(req: Request) -> Response { handle(inbox, req) }
+        });
+    });
+    Result.Ok("http://127.0.0.1:${port}")
+}

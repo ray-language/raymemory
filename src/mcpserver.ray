@@ -1,0 +1,136 @@
+//! raymemory over MCP: what an agent remembers between conversations, in a scope (a project, a
+//! user). remember is a write that can be undone (forget it, or replace it back); forget cannot.
+
+import std/json;
+import mcp/serve;
+import memory;
+from std/json import Json;
+from mcp/serve import Provider;
+
+pub const VERSION: string = "0.1.0";
+
+const INSTRUCTIONS: string = `raymemory keeps what is worth knowing in a later conversation: facts about the project or the user, their preferences, decisions and why, what happened (episodes). Recall before you ask the user something they may have told you already, and before you decide something that may have been decided. Remember things that will still be true next time, in one self-contained sentence with its subject; not the conversation itself. When remember shows a close memory that the new one contradicts or updates, remember again with replaces set to its id: the old one is kept as superseded, not lost.`;
+
+const REMEMBER_SCHEMA: string = `{"type":"object","properties":{
+"text":{"type":"string","description":"One self-contained statement: 'The deploy needs the VPN since March'"},
+"kind":{"type":"string","enum":["fact","preference","decision","episode","note"],"description":"Default note"},
+"subject":{"type":"string","description":"What it is about, a short name used to filter: 'deploy', 'ana', 'raysql'"},
+"tags":{"type":"array","items":{"type":"string"}},
+"replaces":{"type":"string","description":"The id of a memory this one updates or contradicts"},
+"ttl_days":{"type":"integer","minimum":1,"description":"For what stops being true: days until it no longer counts"}},
+"required":["text"]}`;
+
+const RECALL_SCHEMA: string = `{"type":"object","properties":{
+"query":{"type":"string"},
+"k":{"type":"integer","minimum":1,"maximum":20,"description":"Default 5"},
+"kind":{"type":"string","enum":["fact","preference","decision","episode","note"]},
+"subject":{"type":"string"}},
+"required":["query"]}`;
+
+const ID_SCHEMA: string = `{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}`;
+
+fn text(args: Json, key: string) -> string {
+    json.get_string(args, key).unwrap_or("")
+}
+
+pub fn remember(s: memory.Store, args: Json) -> Result<string, string> {
+    let n = memory.Note {
+        text: text(args, "text"),
+        kind: text(args, "kind"),
+        subject: text(args, "subject"),
+        tags: json.get_array(args, "tags")
+            .unwrap_or([])
+            .map(fn(t: Json) -> string { json.as_string(t).unwrap_or("") }),
+        replaces: text(args, "replaces"),
+        ttl_days: json.get_int(args, "ttl_days").unwrap_or(0)
+    };
+    let now = memory.now();
+    let r = memory.remember(s, n, now)?;
+    if (r.existed) {
+        return Result.Ok("Already remembered: ${memory.line(r.memory, now)}");
+    }
+    var out = ["Remembered ${r.memory.id}."];
+    if (r.replaced != "") {
+        out.push("It replaces ${r.replaced}, kept as superseded.");
+    }
+    if (r.related.len() > 0) {
+        out.push(
+            "Closest memories in this scope (if the new one updates or contradicts one, remember again with replaces):"
+        );
+        for m in r.related {
+            out.push("- ${memory.line(m, now)}");
+        }
+    }
+    Result.Ok(out.join("\n"))
+}
+
+pub fn recall(s: memory.Store, args: Json) -> Result<string, string> {
+    let q = text(args, "query");
+    if (q.trim() == "") {
+        return Result.Err("'query' is required");
+    }
+    let a = memory.Ask {
+        query: q,
+        k: json.get_int(args, "k").unwrap_or(5),
+        kind: text(args, "kind"),
+        subject: text(args, "subject")
+    };
+    let now = memory.now();
+    let found = memory.recall(s, a, now)?;
+    if (found.len() == 0) {
+        return Result.Ok("Nothing remembered about that in scope ${s.scope}.");
+    }
+    Result.Ok(found.map(fn(m: memory.Memory) -> string { memory.line(m, now) }).join("\n"))
+}
+
+pub fn get(s: memory.Store, args: Json) -> Result<string, string> {
+    let m = memory.get(s, text(args, "id"))?;
+    var out = memory.line(m, memory.now());
+    if (m.replaces != "") {
+        out = out + "\n(it replaced ${m.replaces})";
+    }
+    Result.Ok(out)
+}
+
+pub fn forget(s: memory.Store, args: Json) -> Result<string, string> {
+    let id = text(args, "id");
+    if (memory.forget(s, id)?) {
+        Result.Ok("Forgot ${id}.")
+    } else {
+        Result.Ok("There was no ${id} in scope ${s.scope}.")
+    }
+}
+
+pub fn build(s: memory.Store) -> Provider {
+    var p = serve.provider("raymemory", VERSION);
+    p.instructions = INSTRUCTIONS + " This server's scope is '${s.scope}'.";
+    serve.read_only_tool(
+        p,
+        "recall",
+        "The memories most related to a query, recent ones weighing more; only active, unexpired ones. Each line: id, kind, subject, age, tags, text.",
+        RECALL_SCHEMA,
+        fn(args: Json) -> Result<string, string> { recall(s, args) }
+    );
+    serve.read_only_tool(
+        p,
+        "get_memory",
+        "One memory by id, also a superseded one (with what replaced it).",
+        ID_SCHEMA,
+        fn(args: Json) -> Result<string, string> { get(s, args) }
+    );
+    serve.write_tool(
+        p,
+        "remember",
+        "Keeps a statement for later conversations. The same text twice is one memory; the answer lists the closest memories so a contradiction can be resolved with replaces.",
+        REMEMBER_SCHEMA,
+        fn(args: Json) -> Result<string, string> { remember(s, args) }
+    );
+    serve.tool(
+        p,
+        "forget",
+        "Deletes a memory for good (to correct one, remember with replaces instead).",
+        ID_SCHEMA,
+        fn(args: Json) -> Result<string, string> { forget(s, args) }
+    );
+    p
+}
